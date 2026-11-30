@@ -38,7 +38,13 @@
  *
  * Usage
  *   node scripts/check-publish-posture.mjs [--root DIR] [--visibility private]
+ *                                          [--registry-versions JSON]
  *                                          [--json] [--mutate]
+ *
+ * `--registry-versions JSON` injects the registry's version list (an array, or
+ * `{ "error": "…" }` to simulate an unreadable registry), so the
+ * SKIPPED_registry_unpublished / P14 branches and their log-level invariance can
+ * be exercised deterministically without the live registry.
  *
  * Verdict: every record that is neither `PASS` nor a reported `SKIPPED_*` fails
  * the run. `--mutate` is the selftest: one structural mutation per check,
@@ -50,6 +56,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const argv = process.argv.slice(2);
 const flag = (name, def) => {
@@ -59,6 +66,7 @@ const flag = (name, def) => {
 
 const ROOT = path.resolve(flag("--root", "."));
 const VISIBILITY_OVERRIDE = flag("--visibility", null);
+const REGISTRY_VERSIONS = flag("--registry-versions", null);
 const JSON_OUT = argv.includes("--json");
 const MUTATE = argv.includes("--mutate");
 
@@ -98,6 +106,63 @@ function liveVisibility() {
     return out ? { value: out, source: "gh repo view" } : { value: null, source: "gh repo view returned nothing" };
   } catch (e) {
     return { value: null, source: `gh repo view failed: ${String(e.message).split("\n")[0]}` };
+  }
+}
+
+// ------------------------------------------------------- registry (data, not text)
+/**
+ * npm's failure text can LEAD with a warning line, so keep the whole (bounded)
+ * text as the detail — but never CLASSIFY on it: it is empty under
+ * `npm_config_loglevel=silent`, which used to turn "not published yet" into
+ * P14_registry_unreadable.
+ */
+function npmErrText(e) {
+  const text = String(e.stderr || e.message || "").replace(/\s+$/, "");
+  return text.split("\n").filter((l) => l.trim()).slice(0, 6).join("; ") || "npm view failed";
+}
+
+/**
+ * Published versions of a package, as DATA: an array, or `{ error }` when the
+ * registry could not be read at all. `--registry-versions JSON` injects the
+ * answer — an array (e.g. `[]`) or `{ "error": "…" }` — so the unpublished and
+ * unreadable branches are exercised deterministically and the log-level
+ * invariance is provable without depending on the live registry.
+ */
+function registryVersions(name) {
+  if (REGISTRY_VERSIONS !== null) {
+    try {
+      const parsed = JSON.parse(REGISTRY_VERSIONS);
+      if (Array.isArray(parsed)) return parsed;
+      if (parsed && typeof parsed === "object" && "error" in parsed) return { error: String(parsed.error) };
+      return [parsed];
+    } catch (e) {
+      return { error: `--registry-versions is not JSON: ${String(e.message).split("\n")[0]}` };
+    }
+  }
+  try {
+    const out = execFileSync("npm", ["view", name, "versions", "--json"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf-8",
+      timeout: 30_000,
+    });
+    const parsed = JSON.parse(out);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch (e) {
+    return { error: npmErrText(e) };
+  }
+}
+
+/** Attestation presence for a published name@version: `{ present }` or `{ error }`. */
+function attestationsOf(name, v) {
+  try {
+    const out = execFileSync("npm", ["view", `${name}@${v}`, "dist.attestations", "--json"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf-8",
+      timeout: 30_000,
+    }).trim();
+    return { present: Boolean(out) && out !== "undefined" && out !== "{}" && out !== "null" };
+  } catch (e) {
+    return { error: npmErrText(e) };
   }
 }
 
@@ -143,6 +208,33 @@ if (doc === null) {
 }
 
 // --------------------------------------------------------------------- workflow
+/**
+ * Body of the job that actually stages the release (contains `npm stage
+ * publish`), or null when no job does. The job-scoped checks (OIDC permission,
+ * environment, token fallback, direct publish, toolchain pin, cache) must bind
+ * to THIS job: a decoy job that carries `id-token: write` and
+ * `environment: npm-publish` while the real staging job goes without them must
+ * not turn those checks green.
+ */
+function stagingJobCode(code) {
+  const lines = code.split("\n");
+  const jobsIdx = lines.findIndex((l) => /^jobs:\s*$/.test(l));
+  if (jobsIdx === -1) return null;
+  const jobs = [];
+  let cur = null;
+  for (let i = jobsIdx + 1; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^\S/.test(l)) break; // a new top-level key ends the jobs map
+    const m = l.match(/^ {2}([A-Za-z0-9_.-]+):\s*$/);
+    if (m) {
+      cur = { name: m[1], body: [] };
+      jobs.push(cur);
+    } else if (cur) cur.body.push(l);
+  }
+  const hit = jobs.find((j) => /\bnpm\s+stage\s+publish\b/.test(j.body.join("\n")));
+  return hit ? hit.body.join("\n") : null;
+}
+
 const wf = readRel(WORKFLOW_REL);
 if (wf === null) {
   record("workflow", "P04_workflow_missing", `${WORKFLOW_REL} not found`);
@@ -160,10 +252,13 @@ if (wf === null) {
     .filter((l) => !/^\s*#/.test(l))
     .join("\n");
 
-  if (/^\s*id-token:\s*write\s*$/m.test(wfCode)) {
-    pass("workflow", "OIDC enabled (id-token: write)");
+  // Job-scoped checks read the STAGING job's body, not the whole file.
+  const jobCode = stagingJobCode(wfCode) ?? wfCode;
+
+  if (/^\s*id-token:\s*write\s*$/m.test(jobCode)) {
+    pass("workflow", "OIDC enabled (id-token: write) on the staging job");
   } else {
-    record("workflow", "P06_oidc_permission_missing", "no `id-token: write` — the OIDC exchange cannot happen");
+    record("workflow", "P06_oidc_permission_missing", "no `id-token: write` on the staging job — the OIDC exchange cannot happen");
   }
 
   // `uses:` values contain no whitespace, so a trailing `# vX` version comment
@@ -178,15 +273,15 @@ if (wf === null) {
     pass("workflow", `all ${refs.length} action refs pinned to commit SHAs`);
   }
 
-  const tokenLines = wfCode.split("\n").filter((l) => /NODE_AUTH_TOKEN|_authToken|secrets\.NPM/i.test(l));
+  const tokenLines = jobCode.split("\n").filter((l) => /NODE_AUTH_TOKEN|_authToken|secrets\.NPM/i.test(l));
   if (tokenLines.length) {
     record("workflow", "P08_token_fallback_present", `long-lived token reachable: ${tokenLines[0].trim()}`);
   } else {
     pass("workflow", "no long-lived npm token reachable by the publish job");
   }
 
-  const direct = wfCode.split("\n").filter((l) => /\bnpm\s+publish\b/.test(l) && !/\bnpm\s+stage\s+publish\b/.test(l));
-  const staged = /\bnpm\s+stage\s+publish\b/.test(wfCode);
+  const direct = jobCode.split("\n").filter((l) => /\bnpm\s+publish\b/.test(l) && !/\bnpm\s+stage\s+publish\b/.test(l));
+  const staged = /\bnpm\s+stage\s+publish\b/.test(jobCode);
   if (direct.length) {
     record("workflow", "P09_direct_publish_present", `direct publish reachable: ${direct[0].trim()}`);
   } else if (!staged) {
@@ -195,7 +290,7 @@ if (wf === null) {
     pass("workflow", "publishes via `npm stage publish` (maintainer 2FA approval required)");
   }
 
-  const envDecl = wfCode.match(/^\s*environment:\s*(\S+)\s*$/m);
+  const envDecl = jobCode.match(/^\s*environment:\s*(\S+)\s*$/m);
   if (!envDecl) {
     record("workflow", "P10_environment_undeclared", "no `environment:` — no human approval gate on the runner");
   } else if (envDecl[1] !== EXPECTED_ENVIRONMENT) {
@@ -208,7 +303,7 @@ if (wf === null) {
     pass("workflow", `declares environment "${EXPECTED_ENVIRONMENT}"`);
   }
 
-  const npmPin = wfCode.match(/npm\s+install\s+-g\s+npm@(\d+\.\d+\.\d+)/);
+  const npmPin = jobCode.match(/npm\s+install\s+-g\s+npm@(\d+\.\d+\.\d+)/);
   if (!npmPin) {
     record(
       "workflow",
@@ -219,7 +314,7 @@ if (wf === null) {
     pass("workflow", `runner npm pinned to ${npmPin[1]} (must equal the version that produced the verified tarball)`);
   }
 
-  if (/package-manager-cache:\s*false\s*$/m.test(wfCode)) {
+  if (/package-manager-cache:\s*false\s*$/m.test(jobCode)) {
     pass("workflow", "dependency cache disabled for the release build");
   } else {
     record("workflow", "P12_cache_enabled", "package-manager-cache is not false");
@@ -237,12 +332,25 @@ if (live.value === null) {
     "repository is private, so npm generates no provenance attestation — the gap must be DISCLOSED in RELEASING.md (enforced by P02/P03)",
   );
 } else {
-  try {
-    const out = execFileSync("npm", ["view", `${pkgName}@${pkgVersion}`, "dist.attestations", "--json"], {
-      stdio: ["ignore", "pipe", "pipe"],
-      encoding: "utf-8",
-    }).trim();
-    if (out && out !== "undefined" && out !== "{}" && out !== "null") {
+  // Decide from the registry's DATA, not from npm's error text: ask for the
+  // version LIST first. "Not published yet" is a registry ANSWER — the list lacks
+  // the version — and survives a log-level change. Only a registry that cannot be
+  // READ at all fails closed (P14). The old text match on `E404` produced P14
+  // under `npm_config_loglevel=silent`, because stderr is empty there.
+  const versions = registryVersions(pkgName);
+  if (versions.error) {
+    record("provenance", "P14_registry_unreadable", `${pkgName} versions could not be read: ${versions.error}`);
+  } else if (!versions.includes(pkgVersion)) {
+    record(
+      "provenance",
+      "SKIPPED_registry_unpublished",
+      `${pkgName}@${pkgVersion} is not on the registry yet (registry holds ${versions.length}: ${versions.join(", ") || "none"})`,
+    );
+  } else {
+    const att = attestationsOf(pkgName, pkgVersion);
+    if (att.error) {
+      record("provenance", "P14_registry_unreadable", `${pkgName}@${pkgVersion} attestations could not be read: ${att.error}`);
+    } else if (att.present) {
       pass("provenance", `${pkgName}@${pkgVersion} carries a provenance attestation`);
     } else {
       record(
@@ -250,17 +358,6 @@ if (live.value === null) {
         "P13_attestation_absent",
         `${pkgName}@${pkgVersion} is published with no attestation although the repository is public`,
       );
-    }
-  } catch (e) {
-    // Fail closed: a registry that cannot be READ is not a registry that says
-    // "no attestation". Only an explicit not-found is a skip — and note that
-    // npm's stderr is empty under loglevel=silent, in which case this lands on
-    // P14 rather than inventing a skip.
-    const line = String(e.stderr || e.message).split("\n").find((l) => l.trim()) ?? "npm view failed";
-    if (/E404|404 Not Found|is not in this registry|No match found for version/i.test(line)) {
-      record("provenance", "SKIPPED_registry_unpublished", `${pkgName}@${pkgVersion} is not on the registry yet`);
-    } else {
-      record("provenance", "P14_registry_unreadable", `${pkgName}@${pkgVersion} could not be read: ${line}`);
     }
   }
 }
@@ -283,7 +380,7 @@ if (JSON_OUT) {
 
 // -------------------------------------------------------------------- --mutate
 if (MUTATE) {
-  const SELF = import.meta.filename ?? new URL(import.meta.url).pathname;
+  const SELF = fileURLToPath(import.meta.url);
   const FILES = ["package.json", DOC_REL, WORKFLOW_REL];
 
   const makeTree = () => {
@@ -333,9 +430,16 @@ if (MUTATE) {
       return;
     }
     const before = fs.readFileSync(file, "utf-8");
-    if (!mut.pattern.test(before)) throw new Error(`target not present in ${path.basename(file)}: ${mut.pattern}`);
-    const after = before.replace(mut.pattern, mut.repl);
-    if (after === before) throw new Error(`no-op mutation in ${path.basename(file)}: ${mut.pattern}`);
+    // A mutation may be a single {pattern,repl} or a sequence of edits, so one
+    // mutation can move a line between jobs (remove here, add there).
+    const edits = mut.edits ?? [{ pattern: mut.pattern, repl: mut.repl }];
+    let after = before;
+    for (const edit of edits) {
+      if (!edit.pattern.test(after)) throw new Error(`target not present in ${path.basename(file)}: ${edit.pattern}`);
+      const next = after.replace(edit.pattern, edit.repl);
+      if (next === after) throw new Error(`no-op mutation in ${path.basename(file)}: ${edit.pattern}`);
+      after = next;
+    }
     fs.writeFileSync(file, after);
   };
 
@@ -366,6 +470,32 @@ if (MUTATE) {
       kind: "replace",
       pattern: /^\s*id-token:\s*write\s*$/m,
       repl: "",
+    },
+    {
+      name: "oidc-moved-to-decoy-job",
+      expected: "P06_oidc_permission_missing",
+      file: "wf",
+      // A decoy job holding `id-token: write` must NOT satisfy the check while
+      // the staging job goes without it: the check is bound to the staging job.
+      edits: [
+        { pattern: /^\s*id-token:\s*write\s*$\n/m, repl: "" },
+        {
+          pattern: /^jobs:\n/m,
+          repl: "jobs:\n  decoy:\n    runs-on: ubuntu-latest\n    permissions:\n      id-token: write\n    steps:\n      - run: echo decoy\n",
+        },
+      ],
+    },
+    {
+      name: "environment-moved-to-decoy-job",
+      expected: "P10_environment_undeclared",
+      file: "wf",
+      edits: [
+        { pattern: /^\s*environment:\s*\S+\s*$\n/m, repl: "" },
+        {
+          pattern: /^jobs:\n/m,
+          repl: "jobs:\n  decoy:\n    runs-on: ubuntu-latest\n    environment: npm-publish\n    steps:\n      - run: echo decoy\n",
+        },
+      ],
     },
     {
       name: "action-unpinned",
@@ -444,8 +574,10 @@ if (MUTATE) {
     }
   }
   console.log(`\n${caught}/${MUTATIONS.length} mutations caught, ${bad} vacuous or missed`);
-  console.log("UNEXERCISED: P13_attestation_absent and P14_registry_unreadable are reached only through a live");
-  console.log("             registry answer about a PUBLISHED version, so no mutation above can fire them.");
+  console.log("UNEXERCISED by mutation: P13_attestation_absent and P14_registry_unreadable need a registry answer");
+  console.log("             about a PUBLISHED version. Their branches, and the log-level invariance of the");
+  console.log("             skip-vs-fail decision, are covered by tests/publish-posture-registry.test.ts, which");
+  console.log("             injects the registry answer with --registry-versions.");
   if (bad > 0) process.exit(2);
 }
 
