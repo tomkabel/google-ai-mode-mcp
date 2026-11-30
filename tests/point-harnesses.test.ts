@@ -80,4 +80,19 @@ describe("point-harnesses hostile inputs", () => {
     // then appear a second time inside the preserved value.
     expect(out.match(/google-ai-search:/g)!.length).toBe(1);
   });
+
+  it("claude: a config whose command is 'echo' is corrected, not left up to date", () => {
+    const home = apply({
+      ".claude.json": JSON.stringify(
+        { mcpServers: { "google-ai-search": { command: "echo", args: ["npx", "-y", SPEC] } } },
+        null,
+        2,
+      ),
+    });
+    const e = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8")).mcpServers["google-ai-search"];
+    // The tail matched the pin, so the old suffix compare declared it up to date
+    // and left the client running `echo` instead of the server.
+    expect(e.command).toBe("npx");
+    expect(e.args).toEqual(["-y", SPEC]);
+  });
 });

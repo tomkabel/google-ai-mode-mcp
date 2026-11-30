@@ -126,7 +126,11 @@ const specOf = (obj) => {
   if (Array.isArray(obj.command)) return obj.command;
   return [obj.command, ...(obj.args ?? [])].filter(Boolean);
 };
-const upToDate = (line) => JSON.stringify(specOf(line).slice(-3)) === JSON.stringify(ARGV);
+// Compare the WHOLE normalized launch command, not a 3-element suffix. With only
+// the last three compared, a config whose `command` is `echo` and whose args end
+// in `npx -y <spec>` looked up to date and was left running `echo` instead of the
+// MCP server; the whole-command compare corrects it like the kilo entry does.
+const upToDate = (line) => JSON.stringify(specOf(line)) === JSON.stringify(ARGV);
 
 // claude
 rewriteJson("claude", join(HOME, ".claude.json"), (d) => {

@@ -93,4 +93,22 @@ describe("V2 workflow scan scope", () => {
     );
     expect(codes(tree(wf)).has("P09_direct_publish_present")).toBe(true);
   });
+
+  it("a second staging job appended after a valid one is caught (P06/P10/P11/P12)", () => {
+    // The hardened job comes FIRST, so a scan that reads only the first staging
+    // job sees nothing wrong; the appended job is the one that must be checked.
+    const wf = BASE_WF.replace(
+      "      - run: npm stage publish\n",
+      "      - run: npm stage publish\n  shadow:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm stage publish\n",
+    );
+    const c = codes(tree(wf));
+    for (const code of [
+      "P06_oidc_permission_missing",
+      "P10_environment_undeclared",
+      "P11_toolchain_unpinned",
+      "P12_cache_enabled",
+    ]) {
+      expect(c.has(code), code).toBe(true);
+    }
+  });
 });

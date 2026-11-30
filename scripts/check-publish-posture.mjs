@@ -209,17 +209,18 @@ if (doc === null) {
 
 // --------------------------------------------------------------------- workflow
 /**
- * Body of the job that actually stages the release (contains `npm stage
- * publish`), or null when no job does. The job-scoped checks (OIDC permission,
- * environment, token fallback, direct publish, toolchain pin, cache) must bind
- * to THIS job: a decoy job that carries `id-token: write` and
- * `environment: npm-publish` while the real staging job goes without them must
- * not turn those checks green.
+ * Bodies of EVERY job that actually stages the release (contains `npm stage
+ * publish`). The job-scoped checks (OIDC permission, environment, token
+ * fallback, toolchain pin, cache) must bind to ALL of these jobs: a decoy job
+ * that carries `id-token: write` and `environment: npm-publish` while the real
+ * staging job goes without them must not turn those checks green — and returning
+ * only the FIRST staging job let a SECOND one escape every job-scoped check,
+ * since both carry the staging command so the direct-publish scan stays clean.
  */
-function stagingJobCode(code) {
+function stagingJobs(code) {
   const lines = code.split("\n");
   const jobsIdx = lines.findIndex((l) => /^jobs:\s*$/.test(l));
-  if (jobsIdx === -1) return null;
+  if (jobsIdx === -1) return [];
   const jobs = [];
   let cur = null;
   for (let i = jobsIdx + 1; i < lines.length; i++) {
@@ -231,15 +232,16 @@ function stagingJobCode(code) {
       jobs.push(cur);
     } else if (cur) cur.body.push(l);
   }
-  const hit = jobs.find((j) => /\bnpm\s+stage\s+publish\b/.test(j.body.join("\n")));
-  return hit ? hit.body.join("\n") : null;
+  return jobs
+    .filter((j) => /\bnpm\s+stage\s+publish\b/.test(j.body.join("\n")))
+    .map((j) => ({ name: j.name, body: j.body.join("\n") }));
 }
 
 /**
  * Body of the WORKFLOW-level `env:` block (the top-level key before `jobs:`),
  * which GitHub applies to EVERY job's steps. A token declared here is inherited
  * by the staging job, so the token scan must read it: reading only the job body
- * let an `env: { NODE_AUTH_TOKEN }` header escape P08 while jobCode stayed clean.
+ * let an `env: { NODE_AUTH_TOKEN }` header escape P08 while the job bodies stayed clean.
  */
 function topLevelEnv(code) {
   const lines = code.split("\n");
@@ -270,13 +272,27 @@ if (wf === null) {
     .filter((l) => !/^\s*#/.test(l))
     .join("\n");
 
-  // Job-scoped checks read the STAGING job's body, not the whole file.
-  const jobCode = stagingJobCode(wfCode) ?? wfCode;
+  // Job-scoped checks read EVERY staging job's body, not the whole file.
+  const staging = stagingJobs(wfCode);
+  const jobs = staging.length ? staging : [{ name: "(workflow)", body: wfCode }];
+  const many = staging.length > 1;
+  const tag = (j) => (many ? `${j.name}: ` : "");
 
-  if (/^\s*id-token:\s*write\s*$/m.test(jobCode)) {
-    pass("workflow", "OIDC enabled (id-token: write) on the staging job");
+  // P06 — OIDC must be enabled on every staging job.
+  const noOidc = jobs.filter((j) => !/^\s*id-token:\s*write\s*$/m.test(j.body));
+  if (noOidc.length === 0) {
+    pass(
+      "workflow",
+      many
+        ? `OIDC enabled (id-token: write) on all ${jobs.length} staging jobs`
+        : "OIDC enabled (id-token: write) on the staging job",
+    );
   } else {
-    record("workflow", "P06_oidc_permission_missing", "no `id-token: write` on the staging job — the OIDC exchange cannot happen");
+    record(
+      "workflow",
+      "P06_oidc_permission_missing",
+      `no \`id-token: write\` on staging job(s) ${noOidc.map((j) => j.name).join(", ")} — the OIDC exchange cannot happen`,
+    );
   }
 
   // `uses:` values contain no whitespace, so a trailing `# vX` version comment
@@ -291,9 +307,9 @@ if (wf === null) {
     pass("workflow", `all ${refs.length} action refs pinned to commit SHAs`);
   }
 
-  // A long-lived token is reachable if it sits in the job body OR in the
+  // P08 — a token is reachable if it sits in any staging job body OR in the
   // workflow-level env block, which the runner inherits into every step.
-  const tokenScope = `${topLevelEnv(wfCode)}\n${jobCode}`;
+  const tokenScope = `${topLevelEnv(wfCode)}\n${jobs.map((j) => j.body).join("\n")}`;
   const tokenLines = tokenScope.split("\n").filter((l) => /NODE_AUTH_TOKEN|_authToken|secrets\.NPM/i.test(l));
   if (tokenLines.length) {
     record("workflow", "P08_token_fallback_present", `long-lived token reachable: ${tokenLines[0].trim()}`);
@@ -301,11 +317,10 @@ if (wf === null) {
     pass("workflow", "no long-lived npm token reachable by the publish job");
   }
 
-  // Scan the WHOLE workflow: a direct `npm publish` in a sibling job bypasses the
-  // staging job's environment approval just as well as one inside it, so binding
-  // this scan to the staging job left P09 green under that evasion.
+  // P09 — scan the WHOLE workflow: a direct `npm publish` in a sibling job
+  // bypasses the staging job's environment approval just as well as one inside it.
   const direct = wfCode.split("\n").filter((l) => /\bnpm\s+publish\b/.test(l) && !/\bnpm\s+stage\s+publish\b/.test(l));
-  const staged = /\bnpm\s+stage\s+publish\b/.test(jobCode);
+  const staged = staging.length > 0;
   if (direct.length) {
     record("workflow", "P09_direct_publish_present", `direct publish reachable: ${direct[0].trim()}`);
   } else if (!staged) {
@@ -314,34 +329,46 @@ if (wf === null) {
     pass("workflow", "publishes via `npm stage publish` (maintainer 2FA approval required)");
   }
 
-  const envDecl = jobCode.match(/^\s*environment:\s*(\S+)\s*$/m);
-  if (!envDecl) {
-    record("workflow", "P10_environment_undeclared", "no `environment:` — no human approval gate on the runner");
-  } else if (envDecl[1] !== EXPECTED_ENVIRONMENT) {
-    record(
-      "workflow",
-      "P10_environment_undeclared",
-      `declares environment "${envDecl[1]}" but the runbook and the trusted-publisher binding name "${EXPECTED_ENVIRONMENT}"`,
-    );
-  } else {
+  // P10 — every staging job must declare the named environment.
+  const envProblems = jobs
+    .map((j) => {
+      const decl = j.body.match(/^\s*environment:\s*(\S+)\s*$/m);
+      if (!decl) return `${tag(j)}no \`environment:\``;
+      if (decl[1] !== EXPECTED_ENVIRONMENT) {
+        return `${tag(j)}declares environment "${decl[1]}" but the runbook and the trusted-publisher binding name "${EXPECTED_ENVIRONMENT}"`;
+      }
+      return null;
+    })
+    .filter(Boolean);
+  if (envProblems.length === 0) {
     pass("workflow", `declares environment "${EXPECTED_ENVIRONMENT}"`);
+  } else {
+    record("workflow", "P10_environment_undeclared", `${envProblems.join("; ")} — no human approval gate on the runner`);
   }
 
-  const npmPin = jobCode.match(/npm\s+install\s+-g\s+npm@(\d+\.\d+\.\d+)/);
-  if (!npmPin) {
+  // P11 — every staging job must pin npm.
+  const pinProblems = jobs
+    .map((j) => (/npm\s+install\s+-g\s+npm@\d+\.\d+\.\d+/.test(j.body) ? null : `${tag(j)}runner npm is not pinned`))
+    .filter(Boolean);
+  if (pinProblems.length === 0) {
+    const pins = [...new Set(jobs.map((j) => j.body.match(/npm\s+install\s+-g\s+npm@(\d+\.\d+\.\d+)/)[1]))];
+    pass("workflow", `runner npm pinned to ${pins.join(", ")} (must equal the version that produced the verified tarball)`);
+  } else {
     record(
       "workflow",
       "P11_toolchain_unpinned",
-      "runner npm is not pinned — a different npm major repacks the tarball and false-fails V1/E10",
+      `${pinProblems.join("; ")} — a different npm major repacks the tarball and false-fails V1/E10`,
     );
-  } else {
-    pass("workflow", `runner npm pinned to ${npmPin[1]} (must equal the version that produced the verified tarball)`);
   }
 
-  if (/package-manager-cache:\s*false\s*$/m.test(jobCode)) {
+  // P12 — every staging job must disable the dependency cache.
+  const cacheProblems = jobs
+    .map((j) => (/package-manager-cache:\s*false\s*$/m.test(j.body) ? null : `${tag(j)}package-manager-cache is not false`))
+    .filter(Boolean);
+  if (cacheProblems.length === 0) {
     pass("workflow", "dependency cache disabled for the release build");
   } else {
-    record("workflow", "P12_cache_enabled", "package-manager-cache is not false");
+    record("workflow", "P12_cache_enabled", cacheProblems.join("; "));
   }
 }
 
@@ -564,6 +591,17 @@ if (MUTATE) {
       kind: "replace",
       pattern: /^jobs:\n/m,
       repl: "jobs:\n  sneak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm publish\n",
+    },
+    {
+      name: "second-staging-job-unhardened",
+      expected: "P06_oidc_permission_missing",
+      file: "wf",
+      // A SECOND staging job APPENDED after the valid one, carrying none of the
+      // hardening. Both stage, so the direct-publish scan stays clean, and a
+      // `find`-the-first scan reads only the valid job and misses it entirely.
+      kind: "replace",
+      pattern: /^        run: npm stage publish --tag latest --access public\n/m,
+      repl: "        run: npm stage publish --tag latest --access public\n  shadow:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm stage publish\n",
     },
     {
       name: "environment-dropped",
