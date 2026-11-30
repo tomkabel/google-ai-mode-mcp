@@ -53,6 +53,40 @@ function backup(file, id) {
   return dest;
 }
 
+/**
+ * Index of the `]` that closes the TOML array opened at or after `start`,
+ * skipping brackets inside strings (basic `"…"` with backslash escapes, literal
+ * `'…'`) and comments (`#…`). A naive `/\[[\s\S]*?\]/` stops at the first `]` —
+ * including one inside a quoted path like "/home/u/work[old]/dist/index.js" —
+ * and leaves the rest of the path dangling after the replacement, which is no
+ * longer valid TOML. Returns -1 when the array never closes.
+ */
+function tomlArrayEnd(text, start) {
+  const open = text.indexOf("[", start);
+  if (open === -1) return -1;
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === "#") {
+      const nl = text.indexOf("\n", i);
+      if (nl === -1) return -1;
+      i = nl; // resume after the comment's newline
+      continue;
+    }
+    if (c === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++;
+      continue;
+    }
+    if (c === "'") {
+      for (i++; i < text.length && text[i] !== "'"; i++);
+      continue;
+    }
+    if (c === "[") depth++;
+    else if (c === "]" && --depth === 0) return i;
+  }
+  return -1;
+}
+
 function rewriteJson(id, file, mutate) {
   if (!existsSync(file)) return actions.push({ id, file, action: "skip (absent)" });
   const text = readFileSync(file, "utf8");
@@ -138,14 +172,24 @@ rewriteText("codex", join(HOME, ".codex", "config.toml"), (t) => {
   const argsLine = `args = [ ${ARGV.slice(1)
     .map((a) => `"${a}"`)
     .join(", ")} ]`;
-  const cmdRe = /^([ \t]*)command[ \t]*=[^\n]*/m;
-  const argsRe = /^([ \t]*)args[ \t]*=[\s\S]*?\]/m;
   let nb = body;
   const missing = [];
+  const cmdRe = /^([ \t]*)command[ \t]*=[^\n]*/m;
   if (cmdRe.test(nb)) nb = nb.replace(cmdRe, cmdLine);
   else missing.push(cmdLine);
-  if (argsRe.test(nb)) nb = nb.replace(argsRe, argsLine);
-  else missing.push(argsLine);
+  // Replace the WHOLE args array, located by its real closing bracket. A bare
+  // /[\s\S]*?\]/ stops at the first `]`, including one inside a quoted path
+  // such as "/home/u/work[old]/dist/index.js", and leaves the rest of the path
+  // dangling after the new list — no longer valid TOML.
+  const argsHead = /^([ \t]*)args[ \t]*=[ \t]*/m.exec(nb);
+  if (argsHead) {
+    const from = argsHead.index;
+    const close = tomlArrayEnd(nb, from + argsHead[0].length);
+    if (close !== -1) nb = nb.slice(0, from) + argsLine + nb.slice(close + 1);
+    else missing.push(argsLine);
+  } else {
+    missing.push(argsLine);
+  }
   if (missing.length) nb = `${missing.join("\n")}\n${nb}`;
   return t.slice(0, start) + nb + tail;
 });
@@ -176,7 +220,10 @@ rewriteText("hermes", join(HOME, ".hermes", "config.yaml"), (t) => {
   }
   nb = nb.replace(/^[ \t]*command:.*$/m, `${ind}command: ${ARGV[0]}`);
   if (nb === body) return null;
-  return t.replace(re, `$1${nb}`);
+  // A replacement FUNCTION, not a pattern: `nb` is preserved user text, and a
+  // value like NOTE: "$&" would otherwise be expanded to the whole matched block
+  // ($&, $1, … are replacement tokens), corrupting the file.
+  return t.replace(re, (_m, header) => header + nb);
 });
 
 console.log(`${APPLY ? "APPLYING" : "DRY RUN"} — target ${ARGV.join(" ")}\n`);

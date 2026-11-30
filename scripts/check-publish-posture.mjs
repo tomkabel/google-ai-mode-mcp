@@ -235,6 +235,24 @@ function stagingJobCode(code) {
   return hit ? hit.body.join("\n") : null;
 }
 
+/**
+ * Body of the WORKFLOW-level `env:` block (the top-level key before `jobs:`),
+ * which GitHub applies to EVERY job's steps. A token declared here is inherited
+ * by the staging job, so the token scan must read it: reading only the job body
+ * let an `env: { NODE_AUTH_TOKEN }` header escape P08 while jobCode stayed clean.
+ */
+function topLevelEnv(code) {
+  const lines = code.split("\n");
+  const i = lines.findIndex((l) => /^env:/.test(l));
+  if (i === -1) return "";
+  const body = [lines[i].replace(/^env:[ \t]*/, "")];
+  for (let j = i + 1; j < lines.length; j++) {
+    if (/^\S/.test(lines[j])) break; // next top-level key
+    body.push(lines[j]);
+  }
+  return body.join("\n");
+}
+
 const wf = readRel(WORKFLOW_REL);
 if (wf === null) {
   record("workflow", "P04_workflow_missing", `${WORKFLOW_REL} not found`);
@@ -273,14 +291,20 @@ if (wf === null) {
     pass("workflow", `all ${refs.length} action refs pinned to commit SHAs`);
   }
 
-  const tokenLines = jobCode.split("\n").filter((l) => /NODE_AUTH_TOKEN|_authToken|secrets\.NPM/i.test(l));
+  // A long-lived token is reachable if it sits in the job body OR in the
+  // workflow-level env block, which the runner inherits into every step.
+  const tokenScope = `${topLevelEnv(wfCode)}\n${jobCode}`;
+  const tokenLines = tokenScope.split("\n").filter((l) => /NODE_AUTH_TOKEN|_authToken|secrets\.NPM/i.test(l));
   if (tokenLines.length) {
     record("workflow", "P08_token_fallback_present", `long-lived token reachable: ${tokenLines[0].trim()}`);
   } else {
     pass("workflow", "no long-lived npm token reachable by the publish job");
   }
 
-  const direct = jobCode.split("\n").filter((l) => /\bnpm\s+publish\b/.test(l) && !/\bnpm\s+stage\s+publish\b/.test(l));
+  // Scan the WHOLE workflow: a direct `npm publish` in a sibling job bypasses the
+  // staging job's environment approval just as well as one inside it, so binding
+  // this scan to the staging job left P09 green under that evasion.
+  const direct = wfCode.split("\n").filter((l) => /\bnpm\s+publish\b/.test(l) && !/\bnpm\s+stage\s+publish\b/.test(l));
   const staged = /\bnpm\s+stage\s+publish\b/.test(jobCode);
   if (direct.length) {
     record("workflow", "P09_direct_publish_present", `direct publish reachable: ${direct[0].trim()}`);
@@ -514,12 +538,32 @@ if (MUTATE) {
       repl: "$1- env:\n$1    NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n$1- name: Stage the release",
     },
     {
+      name: "token-fallback-in-workflow-env",
+      expected: "P08_token_fallback_present",
+      file: "wf",
+      // A token inherited from the WORKFLOW-level env block, with the job body
+      // left clean: the check must read the top-level env, not only the job.
+      kind: "replace",
+      pattern: /^permissions: \{\}\n/m,
+      repl: "permissions: {}\nenv:\n  NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n",
+    },
+    {
       name: "direct-publish",
       expected: "P09_direct_publish_present",
       file: "wf",
       kind: "replace",
       pattern: /npm stage publish/,
       repl: "npm publish",
+    },
+    {
+      name: "direct-publish-in-sibling-job",
+      expected: "P09_direct_publish_present",
+      file: "wf",
+      // A decoy job that publishes directly while the staging job stays intact:
+      // the direct-publish scan must cover the whole workflow, not one job.
+      kind: "replace",
+      pattern: /^jobs:\n/m,
+      repl: "jobs:\n  sneak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm publish\n",
     },
     {
       name: "environment-dropped",

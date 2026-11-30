@@ -77,6 +77,21 @@ The two hard constraints make the order non-negotiable:
    the commit you will tag. (Until this branch merges, `main` still carries the
    upstream package identity and the workflow's name/`repository.url` would not
    match the trusted publisher.)
+
+   **Merge ordering vs. the pinned package (publish-before-merge is not possible
+   for the first release).** This branch pins the literal
+   `@tomkabel/google-ai-mode-mcp@1.1.0` in both `extensions/google-ai-search.ts`
+   and `README.md`. Because the trusted-publisher connection binds to
+   `publish.yml` — a file that only exists on this branch — nothing can stage a
+   release until that workflow is on `main`. So the first release is unavoidably
+   merge → tag → publish, and the pin is a literal that resolves to `E404` only
+   until the first approval lands. During that window the pi surface cannot start
+   and `npm run check:harness:spawn` reports it as
+   `E09_spawn_failed: npx -y @tomkabel/google-ai-mode-mcp@1.1.0: exited 127` — the
+   outage is surfaced, not hidden. The pin stays a literal regardless: a dynamic
+   pin would let the extension drift onto whatever `latest` resolves to, which is
+   the archived upstream `1.0.3`, so the literal trades a short, visible window
+   for permanent version safety.
 2. **Create the GitHub environment** `npm-publish` with required reviewers
    (Settings → Environments). This is the human approval gate in front of the
    runner.
@@ -110,6 +125,23 @@ The two hard constraints make the order non-negotiable:
    connection's* OIDC exchange, and confirm that exchange works (no `ENEEDAUTH`)
    before the 2-day window closes. Approving the staged version remains a
    separate shipping decision, not a validation step.
+
+   **Resolve the already-staged `1.1.0` before you cut that tag.** npm enforces a
+   single uniqueness constraint across staged *and* published versions, so
+   re-staging `1.1.0` is rejected ([npm-stage docs](https://docs.npmjs.com/cli/v11/commands/npm-stage/)),
+   and the workflow requires the tag to equal `package.json` — making `v1.1.0`
+   the only tag the workflow accepts. Two options; the choice belongs to the
+   release process:
+
+   - **Reject the pending stage**: `npm stage reject 676389b9-3b13-4f8f-8562-f38438b2100e`
+     (interactive 2FA), then cut `v1.1.0`. This reuses the current version, so the
+     next release is still `1.1.1`, unchanged.
+   - **Prepare a new version**: bump `package.json` to `1.1.1`, bump the extension
+     and README pins to match (`tests/harness-wiring-doc.test.ts` fails until they
+     do), merge, and cut `v1.1.1`. This starts the published line at `1.1.1` and
+     leaves the staged `1.1.0` to be approved or rejected separately.
+
+   Either way the first tag must be cut *after* the workflow is on `main`.
 5. **Only after a green release**, set Publishing access to
    **"Require two-factor authentication and disallow bypass 2fa tokens
    (recommended)"**, then revoke any leftover automation token on the account.
