@@ -16,6 +16,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
+import { parseJsonc } from "./lib/jsonc.mjs";
 
 const argv = process.argv.slice(2);
 const flag = (name, def) => {
@@ -31,8 +32,26 @@ const ARGV = ["npx", "-y", SPEC];
 const STAMP = new Date().toISOString().replace(/[:.]/g, "-");
 const BACKUP_DIR = resolve(flag("--backup-dir", join(HOME, "config-backups", `harness-wiring-${STAMP}`)));
 
-const parseJsonc = (t) => JSON.parse(t.replace(/,(\s*[}\]])/g, "$1"));
 const actions = [];
+
+/**
+ * Copy `file` into BACKUP_DIR under a name that is never already taken.
+ *
+ * The default backup dir carries a timestamp, so a second run does not collide
+ * on the DIRECTORY — but a caller-supplied `--backup-dir` is reused verbatim, and
+ * a plain `copyFileSync(dest)` would then overwrite the first run's original
+ * with a copy of an already-modified file, silently losing the only pristine
+ * copy. Appending to the timestamped directory name does not help there, so the
+ * FILE name is made unique instead: an existing backup is never clobbered.
+ */
+function backup(file, id) {
+  mkdirSync(BACKUP_DIR, { recursive: true });
+  const base = `${id}-${file.split("/").pop()}`;
+  let dest = join(BACKUP_DIR, base);
+  for (let n = 1; existsSync(dest); n++) dest = join(BACKUP_DIR, `${base}.${n}`);
+  copyFileSync(file, dest);
+  return dest;
+}
 
 function rewriteJson(id, file, mutate) {
   if (!existsSync(file)) return actions.push({ id, file, action: "skip (absent)" });
@@ -46,12 +65,12 @@ function rewriteJson(id, file, mutate) {
   const before = JSON.stringify(doc);
   mutate(doc);
   if (JSON.stringify(doc) === before) return actions.push({ id, file, action: "already on the pin" });
+  let saved;
   if (APPLY) {
-    mkdirSync(BACKUP_DIR, { recursive: true });
-    copyFileSync(file, join(BACKUP_DIR, `${id}-${file.split("/").pop()}`));
+    saved = backup(file, id);
     writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
   }
-  actions.push({ id, file, action: `set ${ARGV.join(" ")}` });
+  actions.push({ id, file, action: `set ${ARGV.join(" ")}`, saved });
 }
 
 function rewriteText(id, file, transform) {
@@ -60,12 +79,12 @@ function rewriteText(id, file, transform) {
   const next = transform(text);
   if (next === null) return actions.push({ id, file, action: "FAILED to locate the google-ai block" });
   if (next === text) return actions.push({ id, file, action: "already on the pin" });
+  let saved;
   if (APPLY) {
-    mkdirSync(BACKUP_DIR, { recursive: true });
-    copyFileSync(file, join(BACKUP_DIR, `${id}-${file.split("/").pop()}`));
+    saved = backup(file, id);
     writeFileSync(file, next);
   }
-  actions.push({ id, file, action: `set ${ARGV.join(" ")}` });
+  actions.push({ id, file, action: `set ${ARGV.join(" ")}`, saved });
 }
 
 const specOf = (obj) => {
@@ -103,29 +122,66 @@ rewriteJson("kilo", join(HOME, ".config", "kilo", "kilo.json"), (d) => {
   if (!e || JSON.stringify(e.command) === JSON.stringify(ARGV)) return;
   e.command = ARGV;
 });
-// codex
+// codex — rewrite ONLY the command/args lines inside the block. Every other key
+// the user set (startup_timeout_sec, enabled, env, …) is preserved verbatim: a
+// full-block replacement silently dropped them while the banner claimed the
+// rewrite was format-preserving.
 rewriteText("codex", join(HOME, ".codex", "config.toml"), (t) => {
-  const block = /\[mcp_servers\.google-ai-search\][\s\S]*?(?=\n\[|$)/;
-  if (!block.test(t)) return null;
-  return t.replace(
-    block,
-    `[mcp_servers.google-ai-search]\ncommand = "${ARGV[0]}"\nargs = [ ${ARGV.slice(1)
-      .map((a) => `"${a}"`)
-      .join(", ")} ]\n`,
-  );
+  const header = t.match(/\[mcp_servers\.google-ai-search\][^\n]*\n/);
+  if (!header) return null;
+  const start = header.index + header[0].length;
+  const rest = t.slice(start);
+  const nextTable = rest.search(/\n\[/);
+  const body = nextTable === -1 ? rest : rest.slice(0, nextTable);
+  const tail = nextTable === -1 ? "" : rest.slice(nextTable);
+  const cmdLine = `command = "${ARGV[0]}"`;
+  const argsLine = `args = [ ${ARGV.slice(1)
+    .map((a) => `"${a}"`)
+    .join(", ")} ]`;
+  const cmdRe = /^([ \t]*)command[ \t]*=[^\n]*/m;
+  const argsRe = /^([ \t]*)args[ \t]*=[\s\S]*?\]/m;
+  let nb = body;
+  const missing = [];
+  if (cmdRe.test(nb)) nb = nb.replace(cmdRe, cmdLine);
+  else missing.push(cmdLine);
+  if (argsRe.test(nb)) nb = nb.replace(argsRe, argsLine);
+  else missing.push(argsLine);
+  if (missing.length) nb = `${missing.join("\n")}\n${nb}`;
+  return t.slice(0, start) + nb + tail;
 });
-// hermes
+// hermes — rewrite ONLY the command/args lines. Keys such as connect_timeout,
+// enabled, env and timeout survive. The block ends at the next non-blank line
+// indented 0–2 spaces (the same boundary check-harness-wiring's yamlGoogleEntry
+// uses), so a following top-level key is never swallowed the way the old
+// `(?=\n  \S|$)` did when google-ai-search was the last child.
 rewriteText("hermes", join(HOME, ".hermes", "config.yaml"), (t) => {
-  const re = /(  google-ai-search:\n)([\s\S]*?)(?=\n  \S|$)/;
-  if (!re.test(t)) return null;
-  const body = `    command: ${ARGV[0]}\n    args:\n${ARGV.slice(1)
-    .map((a) => `      - ${a}`)
-    .join("\n")}\n${t.match(re)[2].match(/^ {4}(connect_timeout|enabled):.*$/gm)?.join("\n") ?? "    enabled: true"}\n`;
-  return t.replace(re, `$1${body}`);
+  const re = /(  google-ai-search:\n)([\s\S]*?)(?=\n {0,2}\S|$)/;
+  const m = t.match(re);
+  if (!m) return null;
+  const body = m[2];
+  if (!/^[ \t]*command:/m.test(body)) return null; // not a real entry
+  const ind = body.match(/^([ \t]+)command:/m)?.[1] ?? "    ";
+  const items = ARGV.slice(1)
+    .map((a) => `${ind}  - ${a}`)
+    .join("\n");
+  let nb = body;
+  if (/^[ \t]*args:[ \t]*\[.*\]/m.test(nb)) {
+    nb = nb.replace(/^[ \t]*args:[ \t]*\[.*\]/m, `${ind}args: [ ${ARGV.slice(1)
+      .map((a) => `"${a}"`)
+      .join(", ")} ]`);
+  } else if (/^[ \t]*args:[ \t]*$/m.test(nb)) {
+    nb = nb.replace(/^([ \t]*)args:[ \t]*\n(?:[ \t]*-[^\n]*\n?)*/m, `${ind}args:\n${items}\n`);
+  } else {
+    nb = nb.replace(/^([ \t]*)command:.*$/m, `$&\n${ind}args:\n${items}`);
+  }
+  nb = nb.replace(/^[ \t]*command:.*$/m, `${ind}command: ${ARGV[0]}`);
+  if (nb === body) return null;
+  return t.replace(re, `$1${nb}`);
 });
 
 console.log(`${APPLY ? "APPLYING" : "DRY RUN"} — target ${ARGV.join(" ")}\n`);
-for (const a of actions) console.log(`  ${a.action.padEnd(34)} ${a.id.padEnd(10)} ${a.file}`);
+for (const a of actions)
+  console.log(`  ${a.action.padEnd(34)} ${a.id.padEnd(10)} ${a.file}${a.saved ? `\n      backup → ${a.saved}` : ""}`);
 const failed = actions.filter((a) => a.action.startsWith("FAILED") || a.action.startsWith("skip (absent)"));
 if (APPLY) console.log(`\nbackups: ${BACKUP_DIR}`);
 console.log(
