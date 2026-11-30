@@ -37,6 +37,7 @@ const run = (home, repo = REPO, opts = {}) => {
     ...(opts.deep ? ["--deep"] : []),
     ...(opts.requireAll ? ["--require-all"] : []),
     ...(opts.registryShasum ? ["--registry-shasum", opts.registryShasum] : []),
+    ...(opts.registryVersions ? ["--registry-versions", opts.registryVersions] : []),
     ...(opts.spawn ? ["--spawn", "--spawn-timeout", String(opts.spawnTimeout ?? 3000)] : []),
   ];
   let out = "";
@@ -122,7 +123,7 @@ function writeJsonHome(home, over = {}) {
     `mcp_servers:\n  google-ai-search:\n    command: ${hermesSpec[0]}\n    args:\n${hermesSpec
       .slice(1)
       .map((a) => `      - ${a}`)
-      .join("")}\n    connect_timeout: 45.0\n    enabled: true\n  shadcn:\n    command: /usr/bin/npx\n`,
+      .join("\n")}\n    connect_timeout: 45.0\n    enabled: true\n  shadcn:\n    command: /usr/bin/npx\n`,
   );
 
   mkdirSync(join(home, ".codex"), { recursive: true });
@@ -163,6 +164,41 @@ function fakeRepo(name, { dist = "fix", srcNewer = false } = {}) {
     writeFileSync(join(dir, "dist", "index.js"), body);
     if (srcNewer) execFileSync("touch", ["-d", `@${Date.now() / 1000 + 60}`, join(dir, "src", "index.ts")]);
   }
+  return dir;
+}
+
+/** A fake repo whose dist/ is a REAL tsc compile of TWO modules, so the
+ *  recursive --deep comparison has an index AND a sibling module to compare. */
+function compiledRepo(name) {
+  const dir = join(ROOT, name);
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src", "index.ts"), 'import { t } from "./tool.js";\nexport const x: number = t;\n');
+  writeFileSync(join(dir, "src", "tool.ts"), "export const t: number = 1;\n");
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: PKG.name, version: PKG.version }, null, 2));
+  writeFileSync(
+    join(dir, "tsconfig.json"),
+    JSON.stringify(
+      {
+        compilerOptions: {
+          target: "ES2022",
+          module: "ES2022",
+          moduleResolution: "bundler",
+          skipLibCheck: true,
+          types: [],
+          outDir: "dist",
+        },
+        include: ["src"],
+      },
+      null,
+      2,
+    ),
+  );
+  try {
+    execFileSync("ln", ["-sfn", join(REPO, "node_modules"), join(dir, "node_modules")]);
+  } catch {
+    /* best-effort: a failure just makes --deep report E03 */
+  }
+  execFileSync(join(REPO, "node_modules", ".bin", "tsc"), ["-p", dir], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
   return dir;
 }
 
@@ -244,6 +280,16 @@ case_("E03: dist is not a compile of src (--deep)", "E03_build_stale", (h) => {
   return { home: h, repo, deep: true, nonVacuous: marker.includes("shuttingDown") };
 });
 
+case_("E03: only a NON-index module is stale (--deep)", "E03_build_stale", (h) => {
+  const repo = compiledRepo("stale-sibling");
+  // index.js still matches its fresh compile; only the sibling module is stale,
+  // which an index-only comparison never saw.
+  const tool = join(repo, "dist", "tool.js");
+  writeFileSync(tool, `${readFileSync(tool, "utf8")}\n// stale\n`);
+  writeJsonHome(h, { pi: null, dist: join(repo, "dist", "index.js") });
+  return { home: h, repo, deep: true, nonVacuous: readFileSync(tool, "utf8").includes("// stale") };
+});
+
 case_("E04: dist built before the shutdown fix", "E04_fix_absent", (h) => {
   const repo = fakeRepo("pre-fix-dist", { dist: "prefix" });
   writeJsonHome(h, { pi: null, dist: join(repo, "dist", "index.js") });
@@ -254,7 +300,7 @@ case_("E04: dist built before the shutdown fix", "E04_fix_absent", (h) => {
 case_("E07: pi package present but extension spawns no pin", "E07_extension_missing", (h) => {
   const repo = fakeRepo("no-extension");
   cpSync(join(REPO, "dist"), join(repo, "dist"), { recursive: true });
-  writeJsonHome(h, { pi: repo });
+  writeJsonHome(h, { pi: repo, dist: join(repo, "dist", "index.js") });
   return { home: h, repo, nonVacuous: !existsSync(join(repo, "extensions", "google-ai-search.ts")) };
 });
 
@@ -271,7 +317,13 @@ case_("E08: npx cache holds the archived package", "E08_npx_cache_present", (h) 
 
 case_("E09: wired to a build that cannot complete an MCP handshake", "E09_spawn_failed", (h) => {
   const repo = fakeRepo("dead-server");
-  writeFileSync(join(repo, "dist", "index.js"), "process.stdin.resume(); // never answers JSON-RPC\n");
+  // Keep the fix tokens present so ONLY the handshake fails — otherwise the
+  // build check (E04_fix_absent) would fire on the same fixture and the case
+  // would no longer isolate E09.
+  writeFileSync(
+    join(repo, "dist", "index.js"),
+    "shuttingDown\nstdin closed (host disconnected)\nstdout closed (host disconnected)\nprocess.stdin.resume(); // never answers JSON-RPC\n",
+  );
   writeJsonHome(h, { dist: join(repo, "dist", "index.js"), pi: null });
   const stub = readFileSync(join(repo, "dist", "index.js"), "utf8");
   const wired = readFileSync(join(h, ".claude.json"), "utf8");
@@ -295,11 +347,21 @@ for (const c of cases) {
   const { codes, code, out } = run(cfg.home, cfg.repo ?? REPO, cfg);
   const observedList = codes[c.expect] ?? [];
   const observed = observedList.length ? observedList.join(",") : undefined;
-  const ok = observedList.length > 0 && cfg.nonVacuous !== false && code === (c.expect === "PASS" ? 0 : 1);
+  // "exactly the expected code" must mean the expected code AND NOTHING ELSE:
+  // a mutation that produced E02 *and* E03, mid-way to the code under test, used
+  // to read as green. Every non-PASS, non-SKIPPED code observed has to be the
+  // expected one.
+  const failingCodes = Object.keys(codes)
+    .filter((k) => !k.startsWith("SKIPPED_") && k !== "PASS")
+    .sort();
+  const onlyExpected =
+    c.expect === "PASS" ? failingCodes.length === 0 : failingCodes.length === 1 && failingCodes[0] === c.expect;
+  const ok = observedList.length > 0 && cfg.nonVacuous !== false && onlyExpected && code === (c.expect === "PASS" ? 0 : 1);
   if (!ok) failures++;
   console.log(`  ${ok ? "OK  " : "BAD "} ${c.name}`);
   console.log(`        expected ${c.expect.padEnd(30)} observed ${String(observed ?? "(none)").padEnd(30)} exit ${code}`);
   if (cfg.nonVacuous === false) console.log(`        MUTATION WAS VACUOUS — the checked field did not change`);
+  if (!onlyExpected) console.log(`        UNEXPECTED/EXTRA FAILING CODES: ${failingCodes.join(", ") || "(none)"}`);
   if (!ok && code === 0 && c.expect !== "PASS") console.log(`        checker exited 0 while a non-PASS code was present\n${out}`);
 }
 
@@ -309,8 +371,14 @@ for (const c of cases) {
 // human-facing error text. Deciding skip-vs-fail by reading that text made ONE
 // registry state report E10 when silenced and SKIPPED_absent when not. The
 // registry's version list is DATA and survives the change; this asserts the
-// verdict survives it too. Non-vacuity rests on the measured pair taken from the
-// pre-fix checker — E10 under silence, SKIPPED_absent without — not on assertion.
+// verdict survives it too.
+//
+// The registry answer is INJECTED (`--registry-versions []`, a list that lacks
+// the repository version), so the unpublished branch actually runs in BOTH
+// invocations no matter what the live registry holds — otherwise the pair could
+// both return PASS after a publish and the test would prove nothing. The `loud`
+// run also strips any npm_config_loglevel inherited from the parent, so "loud"
+// really is loud even under `npm run --silent`.
 {
   const home = join(ROOT, "home-loglevel-invariance");
   mkdirSync(home, { recursive: true });
@@ -320,11 +388,15 @@ for (const c of cases) {
     for (const [code, surfaces] of Object.entries(codes)) if (surfaces.includes("published")) return code;
     return "(none)";
   };
-  const loud = run(home, REPO, {});
-  const quiet = run(home, REPO, { env: { ...process.env, npm_config_loglevel: "silent" } });
+  const loudEnv = { ...process.env };
+  delete loudEnv.npm_config_loglevel;
+  const unpublished = "[]";
+  const loud = run(home, REPO, { registryVersions: unpublished, env: loudEnv });
+  const quiet = run(home, REPO, { registryVersions: unpublished, env: { ...process.env, npm_config_loglevel: "silent" } });
   const loudCode = codeOf(loud);
   const quietCode = codeOf(quiet);
-  const same = loudCode === quietCode && loud.code === quiet.code;
+  const same =
+    loudCode === quietCode && loudCode === "SKIPPED_absent" && loud.code === 0 && quiet.code === 0;
 
   if (!same) failures++;
   console.log(`  ${same ? "OK  " : "BAD "} log-level invariance of the published verdict`);
@@ -332,7 +404,7 @@ for (const c of cases) {
   console.log(`        npm_config_loglevel=silent    ${quietCode.padEnd(30)} exit ${quiet.code}`);
   if (!same)
     console.log(
-      `        one registry state produced two verdicts — the skip-vs-fail decision is reading npm's log text, not the registry`,
+      `        expected SKIPPED_absent / exit 0 twice from a registry answer that lacks the repo version; got the pair above`,
     );
 }
 
