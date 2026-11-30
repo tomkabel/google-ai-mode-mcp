@@ -128,9 +128,18 @@ another version.
 npx -y @tomkabel/google-ai-mode-mcp@1.1.0   # verifies the MCP handshake, then waits for a client
 ```
 
+> ℹ️ **Version not resolvable yet?** A release staged with `npm stage publish`
+> does not reach the registry until a maintainer approves it, and `npx` cannot
+> fetch it before then. In that window, use the local-build form further down —
+> `npm run check:harness` accepts either wiring and reports which one each client
+> has. "Publishable" is not the same as "published and verified"; the release
+> state is tracked in `RELEASING.md`.
+
 **Claude Code**
 ```bash
-claude mcp add google-ai-search npx -y @tomkabel/google-ai-mode-mcp@1.1.0
+# The `--` separates Claude's own flags from the server command: without it,
+# Claude reads `-y` as its own option and the command fails with "unknown option".
+claude mcp add google-ai-search -- npx -y @tomkabel/google-ai-mode-mcp@1.1.0
 ```
 
 **Codex** — `~/.codex/config.toml`:
@@ -170,7 +179,9 @@ cline mcp add google-ai-search -- npx -y @tomkabel/google-ai-mode-mcp@1.1.0
 
 **Gemini**
 ```bash
-gemini mcp add google-ai-search npx -y @tomkabel/google-ai-mode-mcp@1.1.0 --scope user
+# `-s user` is Gemini's own flag and goes before the server; `--` lets `-y` and
+# the package reach `npx` as server args instead of being parsed as Gemini flags.
+gemini mcp add -s user google-ai-search npx -- -y @tomkabel/google-ai-mode-mcp@1.1.0
 ```
 
 **VS Code**

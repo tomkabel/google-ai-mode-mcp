@@ -102,9 +102,14 @@ The two hard constraints make the order non-negotiable:
    allowed for new connections), and never lands a version on the registry by
    itself.
 
-4. **Validate the connection within 2 days**: approve the staged `1.1.0` if it is
-   still what you want to ship, or cut a tag and let the workflow stage a fresh
-   one. Confirm the OIDC exchange works (no `ENEEDAUTH`) before the window closes.
+4. **Validate the connection within 2 days**: approving the staged `1.1.0` ships
+   it but does **not** validate the connection — approval is an interactive 2FA
+   action (`npm stage approve`), and npm does not run it over OIDC, so a green
+   approval proves nothing about the trusted-publisher wiring. Instead **cut a
+   tag** (`v*`) so the workflow stages a fresh release *through this
+   connection's* OIDC exchange, and confirm that exchange works (no `ENEEDAUTH`)
+   before the 2-day window closes. Approving the staged version remains a
+   separate shipping decision, not a validation step.
 5. **Only after a green release**, set Publishing access to
    **"Require two-factor authentication and disallow bypass 2fa tokens
    (recommended)"**, then revoke any leftover automation token on the account.
@@ -149,29 +154,38 @@ npm run check:harness:spawn
 # V2 — pipeline posture + disclosure honesty (must be green)
 node scripts/check-publish-posture.mjs
 
-# V2 as a selftest: 12 structural mutations, each must be caught
+# V2 as a selftest: 14 structural mutations, each must be caught
 node scripts/check-publish-posture.mjs --mutate
 
-# Attestation readability (only meaningful once the repository is public)
-npm audit signatures
+# Attestation readability — run in a SEPARATE consumer project, and only once a
+# release is published. Running `npm audit signatures` at THIS repo's root checks
+# the repo's own DEPENDENCIES, not @tomkabel/google-ai-mode-mcp, so a green exit
+# there proves nothing about our release. A successful run also does NOT require
+# an attestation from every dependency, only that the ones present verify.
+tmp="$(mktemp -d)"; (cd "$tmp" && npm init -y >/dev/null \
+  && npm install @tomkabel/google-ai-mode-mcp@1.1.0 \
+  && npm audit signatures); rm -rf "$tmp"
 ```
 
 ## Known gaps and unverified items
 
-- **`P13_attestation_absent` and `P14_registry_unreadable` have never fired.** The
-  repository is public now, so V2 takes that branch on every run, but neither code
-  can fire until a version is published: both are reached only through a live
-  registry answer about a published version, and no mutation in the selftest
-  reaches them. `P14` is deliberately fail-closed — a registry that cannot be read
-  is reported as a failure, never as "no attestation".
-- **V1's unpublished-version classification no longer depends on npm's log
+- **`P13_attestation_absent` and `P14_registry_unreadable` have never fired
+  LIVE.** The repository is public now, so V2 takes that branch on every run, but
+  neither code can fire until a version is published. Their branches are covered
+  deterministically instead: `tests/publish-posture-registry.test.ts` injects the
+  registry's answer with `--registry-versions` and asserts an unpublished version
+  is `SKIPPED_registry_unpublished` while a genuine read error stays
+  `P14_registry_unreadable`. `P14` is deliberately fail-closed — a registry that
+  cannot be read is reported as a failure, never as "no attestation".
+- **The unpublished-vs-unreadable classification no longer depends on npm's log
   level.** It used to: `--silent`, or `npm_config_loglevel=silent` from any
   caller, removes npm's human-facing error text, so one unchanged registry state
-  reported `E10_published_artifact_mismatch` with exit 1 when silenced and
-  `SKIPPED_absent` with exit 0 when not. The skip-vs-fail decision is now read
-  from the registry's own version list — command output, which survives a
-  log-level change — and `npm run check:harness:selftest` asserts the two levels
-  agree rather than trusting either one.
+  reported a failure with exit 1 when silenced and a skip with exit 0 when not.
+  Both V1 (`check-harness-wiring`) and V2 (`check-publish-posture`) now decide
+  from the registry's own version LIST — command output, which survives a
+  log-level change. `npm run check:harness:selftest` drives the unpublished branch
+  with an injected registry answer and asserts the verdict is identical at both
+  levels, and `tests/publish-posture-registry.test.ts` does the same for V2.
 - **npm 12 install-script defaults may affect consumers.** npm 12 sets
   `allowScripts` off, so a dependency's `postinstall` no longer runs on a plain
   install. If `patchright` downloads a browser in its `postinstall`, a fresh
