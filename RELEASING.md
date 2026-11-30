@@ -30,29 +30,35 @@ repository private again therefore forces this section to be rewritten instead o
 quietly becoming false; attestations already issued stay valid, but no new ones
 would be generated.
 
-## Measured state (2026-11-21)
+## Measured state (2026-11-30)
 
 Already true, and verified rather than assumed:
 
 - `@tomkabel/google-ai-mode-mcp` exists on the registry. Its only published
   version is the staged-publishing placeholder `0.0.0-stage`, which is what
   `latest` currently resolves to.
-- `1.1.0` is **staged** and awaiting a maintainer 2FA approval — stage id
-  `676389b9-3b13-4f8f-8562-f38438b2100e`, shasum
-  `4d4dbda851c6adb69823dd75151b4cfe701d79f3`, dist-tag `latest`.
-- That shasum equals `npm pack` of this tree, so "the staged artifact is this
-  code" is a checked fact.
+- `1.1.1` is **staged** and awaiting a maintainer 2FA approval — stage id
+  `67a5e5c4-07f4-4981-b950-8c0df0b6aec0`, shasum
+  `7dd0d2e6fbdd86a3d07797b4ed0c044a35e9d995`, dist-tag `latest`.
+- That shasum equals `npm pack` of this tree (npm 12.2.3, the pinned toolchain),
+  so "the staged artifact is this code" is a checked fact.
+- A **stale `1.1.0` stage** (id `676389b9-3b13-4f8f-8562-f38438b2100e`, shasum
+  `4d4dbda851c6adb69823dd75151b4cfe701d79f3`, 2026-11-21) is still present. Its
+  tarball predates this tree, and npm's one-version-one-slot rule blocks
+  re-staging `1.1.0` (`E409 Cannot stage previously published version`). Removing
+  it needs `npm stage reject` (interactive 2FA) and is not on the critical path,
+  because the first release goes out as `1.1.1`.
 - GitHub Actions schedules jobs in this repository: probe run `44847913983`
   picked up a runner 3 s after the push and completed `success`.
-- `README.md` advertises `@tomkabel/google-ai-mode-mcp@1.1.0`, which currently
+- `README.md` advertises `@tomkabel/google-ai-mode-mcp@1.1.1`, which currently
   returns `E404` because that version is staged and not yet approved.
 - That makes the pi extension **unable to start**. `npm run check:harness:spawn`
-  reports `E09_spawn_failed: npx -y @tomkabel/google-ai-mode-mcp@1.1.0: exited
+  reports `E09_spawn_failed: npx -y @tomkabel/google-ai-mode-mcp@1.1.1: exited
   127 before handshake`, while the other six surfaces run this repo's `dist/`
   and complete a real `tools/list` with `search_ai` listed. So "not published
   yet" is a SKIP for V1's artifact comparison but a genuine runtime outage for
   the one surface that spawns the published package. Approving the staged
-  `1.1.0` is what closes it; nothing in this repository can.
+  `1.1.1` is what closes it; nothing in this repository can.
 - The repository is **public** as of 2026-11-21 (ADR 0003) — the change that
   makes provenance possible at all. Secret scanning, push protection and
   Dependabot security updates are enabled. `secret_scanning_validity_checks` and
@@ -80,14 +86,14 @@ The two hard constraints make the order non-negotiable:
 
    **Merge ordering vs. the pinned package (publish-before-merge is not possible
    for the first release).** This branch pins the literal
-   `@tomkabel/google-ai-mode-mcp@1.1.0` in both `extensions/google-ai-search.ts`
+   `@tomkabel/google-ai-mode-mcp@1.1.1` in both `extensions/google-ai-search.ts`
    and `README.md`. Because the trusted-publisher connection binds to
    `publish.yml` — a file that only exists on this branch — nothing can stage a
    release until that workflow is on `main`. So the first release is unavoidably
    merge → tag → publish, and the pin is a literal that resolves to `E404` only
    until the first approval lands. During that window the pi surface cannot start
    and `npm run check:harness:spawn` reports it as
-   `E09_spawn_failed: npx -y @tomkabel/google-ai-mode-mcp@1.1.0: exited 127` — the
+   `E09_spawn_failed: npx -y @tomkabel/google-ai-mode-mcp@1.1.1: exited 127` — the
    outage is surfaced, not hidden. The pin stays a literal regardless: a dynamic
    pin would let the extension drift onto whatever `latest` resolves to, which is
    the archived upstream `1.0.3`, so the literal trades a short, visible window
@@ -117,7 +123,7 @@ The two hard constraints make the order non-negotiable:
    allowed for new connections), and never lands a version on the registry by
    itself.
 
-4. **Validate the connection within 2 days**: approving the staged `1.1.0` ships
+4. **Validate the connection within 2 days**: approving the staged `1.1.1` ships
    it but does **not** validate the connection — approval is an interactive 2FA
    action (`npm stage approve`), and npm does not run it over OIDC, so a green
    approval proves nothing about the trusted-publisher wiring. Instead **cut a
@@ -128,18 +134,18 @@ The two hard constraints make the order non-negotiable:
 
    **Resolve the already-staged `1.1.0` before you cut that tag.** npm enforces a
    single uniqueness constraint across staged *and* published versions, so
-   re-staging `1.1.0` is rejected ([npm-stage docs](https://docs.npmjs.com/cli/v11/commands/npm-stage/)),
-   and the workflow requires the tag to equal `package.json` — making `v1.1.0`
-   the only tag the workflow accepts. Two options; the choice belongs to the
-   release process:
+   re-staging `1.1.0` is rejected (`E409 Cannot stage previously published
+   version`; [npm-stage docs](https://docs.npmjs.com/cli/v11/commands/npm-stage/)),
+   and the workflow requires the tag to equal `package.json`. Two options:
 
-   - **Reject the pending stage**: `npm stage reject 676389b9-3b13-4f8f-8562-f38438b2100e`
-     (interactive 2FA), then cut `v1.1.0`. This reuses the current version, so the
-     next release is still `1.1.1`, unchanged.
-   - **Prepare a new version**: bump `package.json` to `1.1.1`, bump the extension
-     and README pins to match (`tests/harness-wiring-doc.test.ts` fails until they
-     do), merge, and cut `v1.1.1`. This starts the published line at `1.1.1` and
-     leaves the staged `1.1.0` to be approved or rejected separately.
+   - **Reject the pending stage** — `npm stage reject 676389b9-3b13-4f8f-8562-f38438b2100e`
+     (interactive 2FA), then cut `v1.1.0`. Reuses the version; the next release
+     would then be `1.1.1`.
+   - **Prepare a new version** — bump `package.json`, the extension pin and the
+     README pins together (`tests/harness-wiring-doc.test.ts` fails until they
+     match), stage it, then cut `v1.1.1`. **This is the option that was taken:**
+     `1.1.1` is the staged version (see *Measured state*), so the tag to cut is
+     `v1.1.1`; the stale `1.1.0` stage is left for a later `npm stage reject`.
 
    Either way the first tag must be cut *after* the workflow is on `main`.
 5. **Only after a green release**, set Publishing access to
@@ -177,7 +183,7 @@ nothing.
 ## Acceptance
 
 ```bash
-# V1 — registry artifact == this tree's build (green once 1.1.0 is approved)
+# V1 — registry artifact == this tree's build (green once 1.1.1 is approved)
 node scripts/check-harness-wiring.mjs --deep
 
 # Boot check — every wired surface completes a real MCP tools/list handshake
@@ -186,7 +192,7 @@ npm run check:harness:spawn
 # V2 — pipeline posture + disclosure honesty (must be green)
 node scripts/check-publish-posture.mjs
 
-# V2 as a selftest: 14 structural mutations, each must be caught
+# V2 as a selftest: 17 structural mutations, each must be caught
 node scripts/check-publish-posture.mjs --mutate
 
 # Attestation readability — run in a SEPARATE consumer project, and only once a
@@ -195,7 +201,7 @@ node scripts/check-publish-posture.mjs --mutate
 # there proves nothing about our release. A successful run also does NOT require
 # an attestation from every dependency, only that the ones present verify.
 tmp="$(mktemp -d)"; (cd "$tmp" && npm init -y >/dev/null \
-  && npm install @tomkabel/google-ai-mode-mcp@1.1.0 \
+  && npm install @tomkabel/google-ai-mode-mcp@1.1.1 \
   && npm audit signatures); rm -rf "$tmp"
 ```
 

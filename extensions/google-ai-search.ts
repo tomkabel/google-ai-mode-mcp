@@ -18,7 +18,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Type } from "typebox";
 
-const SERVER_SPEC = "@tomkabel/google-ai-mode-mcp@1.1.0";
+const SERVER_SPEC = "@tomkabel/google-ai-mode-mcp@1.1.1";
 
 export default function (pi: ExtensionAPI) {
   let client: Client | null = null;

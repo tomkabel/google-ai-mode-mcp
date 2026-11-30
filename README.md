@@ -125,7 +125,7 @@ another version.
 **0. Nothing to install** — `npx` fetches the pinned version on first use:
 
 ```bash
-npx -y @tomkabel/google-ai-mode-mcp@1.1.0   # verifies the MCP handshake, then waits for a client
+npx -y @tomkabel/google-ai-mode-mcp@1.1.1   # verifies the MCP handshake, then waits for a client
 ```
 
 > ℹ️ **Version not resolvable yet?** A release staged with `npm stage publish`
@@ -139,14 +139,14 @@ npx -y @tomkabel/google-ai-mode-mcp@1.1.0   # verifies the MCP handshake, then w
 ```bash
 # The `--` separates Claude's own flags from the server command: without it,
 # Claude reads `-y` as its own option and the command fails with "unknown option".
-claude mcp add google-ai-search -- npx -y @tomkabel/google-ai-mode-mcp@1.1.0
+claude mcp add google-ai-search -- npx -y @tomkabel/google-ai-mode-mcp@1.1.1
 ```
 
 **Codex** — `~/.codex/config.toml`:
 ```toml
 [mcp_servers.google-ai-search]
 command = "npx"
-args = [ "-y", "@tomkabel/google-ai-mode-mcp@1.1.0" ]
+args = [ "-y", "@tomkabel/google-ai-mode-mcp@1.1.1" ]
 ```
 
 **Zed** — `~/.config/zed/settings.json`, under `context_servers`:
@@ -154,7 +154,7 @@ args = [ "-y", "@tomkabel/google-ai-mode-mcp@1.1.0" ]
 "mcp-server-google-ai-search": {
   "enabled": true,
   "command": "npx",
-  "args": ["-y", "@tomkabel/google-ai-mode-mcp@1.1.0"]
+  "args": ["-y", "@tomkabel/google-ai-mode-mcp@1.1.1"]
 }
 ```
 
@@ -162,31 +162,31 @@ args = [ "-y", "@tomkabel/google-ai-mode-mcp@1.1.0" ]
 ```json
 "google-ai-search": {
   "type": "local",
-  "command": ["npx", "-y", "@tomkabel/google-ai-mode-mcp@1.1.0"],
+  "command": ["npx", "-y", "@tomkabel/google-ai-mode-mcp@1.1.1"],
   "enabled": true
 }
 ```
 
 **Kimi Code** — `~/.kimi-code/mcp.json`:
 ```json
-{ "mcpServers": { "google-ai-search": { "command": "npx", "args": ["-y", "@tomkabel/google-ai-mode-mcp@1.1.0"] } } }
+{ "mcpServers": { "google-ai-search": { "command": "npx", "args": ["-y", "@tomkabel/google-ai-mode-mcp@1.1.1"] } } }
 ```
 
 **Cline**
 ```bash
-cline mcp add google-ai-search -- npx -y @tomkabel/google-ai-mode-mcp@1.1.0
+cline mcp add google-ai-search -- npx -y @tomkabel/google-ai-mode-mcp@1.1.1
 ```
 
 **Gemini**
 ```bash
 # `-s user` is Gemini's own flag and goes before the server; `--` lets `-y` and
 # the package reach `npx` as server args instead of being parsed as Gemini flags.
-gemini mcp add -s user google-ai-search npx -- -y @tomkabel/google-ai-mode-mcp@1.1.0
+gemini mcp add -s user google-ai-search npx -- -y @tomkabel/google-ai-mode-mcp@1.1.1
 ```
 
 **VS Code**
 ```bash
-code --add-mcp '{"name":"google-ai-search","command":"npx","args":["-y","@tomkabel/google-ai-mode-mcp@1.1.0"]}'
+code --add-mcp '{"name":"google-ai-search","command":"npx","args":["-y","@tomkabel/google-ai-mode-mcp@1.1.1"]}'
 ```
 
 **Hermes Agent** — add to `~/.hermes/config.yaml` under `mcp_servers:`:
@@ -194,7 +194,7 @@ code --add-mcp '{"name":"google-ai-search","command":"npx","args":["-y","@tomkab
 mcp_servers:
   google-ai-search:
     command: npx
-    args: ["-y", "@tomkabel/google-ai-mode-mcp@1.1.0"]
+    args: ["-y", "@tomkabel/google-ai-mode-mcp@1.1.1"]
     connect_timeout: 45.0
     enabled: true
 ```
@@ -214,7 +214,7 @@ from `package.json`.
   "mcpServers": {
     "google-ai-search": {
       "command": "npx",
-      "args": ["-y", "@tomkabel/google-ai-mode-mcp@1.1.0"]
+      "args": ["-y", "@tomkabel/google-ai-mode-mcp@1.1.1"]
     }
   }
 }
@@ -238,7 +238,7 @@ it with `xvfb-run`:
   "mcpServers": {
     "google-ai-search": {
       "command": "xvfb-run",
-      "args": ["-a", "npx", "-y", "@tomkabel/google-ai-mode-mcp@1.1.0"]
+      "args": ["-a", "npx", "-y", "@tomkabel/google-ai-mode-mcp@1.1.1"]
     }
   }
 }

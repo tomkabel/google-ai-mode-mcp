@@ -1,6 +1,6 @@
 {
   "name": "@tomkabel/google-ai-mode-mcp",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "MCP server that plugs any LLM into Google AI Mode for free, cited, token-efficient web research \u2014 Patchright + persistent profile, content-stable completion detection, machine-readable ok/degraded/failed status, multi-language (incl. Estonian) support.",
   "type": "module",
   "bin": {
