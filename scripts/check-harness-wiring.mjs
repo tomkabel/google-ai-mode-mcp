@@ -28,23 +28,26 @@
  *
  * Usage: node scripts/check-harness-wiring.mjs [--home DIR] [--repo DIR]
  *        [--deep] [--spawn] [--spawn-timeout MS] [--require-all]
- *        [--registry-shasum SHA] [--json]
+ *        [--registry-shasum SHA] [--registry-versions JSON] [--json]
  * Defaults: --home $HOME, --repo <this repo>. A surface that is not configured
  * on this machine is SKIPPED (non-failing) so the check is portable and can run
  * from `npm run check`; --require-all turns those into E06 failures for an
  * audit of one machine. --deep compiles src/ into a temp dir and byte-compares
- * it with dist/. --spawn launches each distinct wired argv and requires an MCP
- * initialize + tools/list carrying `search_ai`. --registry-shasum pins the
- * registry shasum for E10 (offline / mutation use).
+ * EVERY emitted module (recursively) with dist/, not just index.js. --spawn
+ * launches each distinct wired argv and requires an MCP initialize + tools/list
+ * carrying `search_ai`. --registry-shasum and --registry-versions inject the
+ * registry's answer (offline / mutation use), so the skip-vs-fail decision can
+ * be exercised deterministically instead of against whatever the registry holds.
  *
  * Only a code that is neither PASS nor SKIPPED_* fails the run, and skipped
  * surfaces are printed and counted in the verdict rather than hidden.
  */
-import { readFileSync, existsSync, readdirSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { parseJsonc } from "./lib/jsonc.mjs";
 
 const argv = process.argv.slice(2);
 const flag = (name, def) => {
@@ -58,6 +61,7 @@ const SPAWN = argv.includes("--spawn");
 const SPAWN_TIMEOUT = Number(flag("--spawn-timeout", "20000"));
 const REQUIRE_ALL = argv.includes("--require-all");
 const REGISTRY_SHASUM = flag("--registry-shasum", null);
+const REGISTRY_VERSIONS = flag("--registry-versions", null);
 const JSON_OUT = argv.includes("--json");
 const DIST = join(REPO, "dist", "index.js");
 
@@ -74,7 +78,17 @@ const FIX_TOKENS = [
 // ---------- tolerant parsers (JSONC + a minimal TOML/YAML block scan) ----------
 
 const readText = (p) => readFileSync(p, "utf8");
-const parseJsonc = (text) => JSON.parse(text.replace(/,(\s*[}\]])/g, "$1"));
+
+/** Every file under `dir`, as paths relative to `dir` (recursive). */
+function walkFiles(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(full).map((r) => join(entry.name, r)));
+    else out.push(entry.name);
+  }
+  return out;
+}
 
 function tomlBlock(text, header) {
   const lines = text.split("\n");
@@ -231,16 +245,43 @@ function buildChecks() {
   const text = readText(DIST);
   if (DEEP) {
     const tmp = mkdtempSync(join(tmpdir(), "gam-dist-"));
+    const distDir = join(REPO, "dist");
     try {
       execFileSync(join(REPO, "node_modules", ".bin", "tsc"), ["--outDir", tmp], {
         cwd: REPO,
         stdio: ["ignore", "pipe", "pipe"],
       });
-      const fresh = readFileSync(join(tmp, "index.js"));
-      const built = readFileSync(DIST);
-      if (!fresh.equals(built)) {
-        record("build", "E03_build_stale", `dist/index.js != fresh tsc output (${built.length} vs ${fresh.length} bytes)`);
-        return { ok: false, bytes: built.length };
+      // Compare EVERY compiled module, not just index.js: a change confined to
+      // src/tools/search-tool.ts leaves dist/index.js byte-identical while
+      // dist/tools/search-tool.js goes stale, and index.js imports it at
+      // runtime — so an index-only check passed a client onto old code, the
+      // exact defect ADR-0001 exists to prevent.
+      //
+      // `.map` files are excluded: a source map records its sources RELATIVE to
+      // the output dir, so compiling into a temp dir always rewrites the path
+      // (`../src/x` -> `../../../../…/src/x`) and a byte compare of maps is a
+      // guaranteed false positive. `declarationMap`/`sourceMap` are debugging
+      // aids; the executable and type outputs are what a stale build corrupts.
+      const codeFiles = (list) => list.filter((rel) => !rel.endsWith(".map"));
+      const fresh = codeFiles(walkFiles(tmp));
+      const built = codeFiles(walkFiles(distDir));
+      const freshSet = new Set(fresh);
+      const diffs = [];
+      for (const rel of fresh) {
+        const db = join(distDir, rel);
+        if (!existsSync(db)) diffs.push(`missing in dist/: ${rel}`);
+        else if (!readFileSync(join(tmp, rel)).equals(readFileSync(db))) diffs.push(`content differs: ${rel}`);
+      }
+      // A file left in dist/ that a fresh compile no longer produces is a stale
+      // module too (deleted or renamed source still shipped to the client).
+      for (const rel of built) if (!freshSet.has(rel)) diffs.push(`stale in dist/ (not produced now): ${rel}`);
+      if (diffs.length) {
+        record(
+          "build",
+          "E03_build_stale",
+          `dist/ != fresh tsc output — ${diffs.slice(0, 5).join("; ")}${diffs.length > 5 ? ` (+${diffs.length - 5} more)` : ""}`,
+        );
+        return { ok: false, bytes: existsSync(DIST) ? readFileSync(DIST).length : 0 };
       }
     } catch (e) {
       record("build", "E03_build_stale", `fresh compile failed: ${String(e).split("\n")[0]}`);
@@ -276,6 +317,17 @@ function localPackShasum() {
 }
 
 /**
+ * npm's failure text can LEAD with a warning line (`npm warn …`) or a TLS
+ * notice, so the meaningful error is not always the first non-empty line. Keep
+ * the whole (bounded) text as the detail — classification never reads it,
+ * because the skip-vs-fail decision is made from the registry's own DATA.
+ */
+function npmErrText(e) {
+  const text = String(e.stderr || e.message || "").replace(/\s+$/, "");
+  return text.split("\n").filter((l) => l.trim()).slice(0, 6).join("; ") || "npm view failed";
+}
+
+/**
  * Published versions of a package, as DATA.
  *
  * The skip-vs-fail decision must not be read off npm's human-facing error text:
@@ -283,8 +335,21 @@ function localPackShasum() {
  * `npm_config_loglevel=silent` anywhere in the environment), which used to turn
  * "this version is not published yet" into an E10 failure. Command *results* on
  * stdout survive a log-level change; log output does not.
+ *
+ * `--registry-versions JSON` injects the answer (a version list, or `[]`),
+ * mirroring `--registry-shasum`: it lets the selftest drive the
+ * unpublished-version branch deterministically, with no dependence on what the
+ * live registry happens to hold.
  */
 function registryVersions(name) {
+  if (REGISTRY_VERSIONS !== null) {
+    try {
+      const parsed = JSON.parse(REGISTRY_VERSIONS);
+      return Array.isArray(parsed) ? parsed : [parsed];
+    } catch (e) {
+      return { error: `--registry-versions is not JSON: ${String(e.message).split("\n")[0]}` };
+    }
+  }
   if (REGISTRY_SHASUM) return null; // injected: presence is asserted, not probed
   try {
     const out = execFileSync("npm", ["view", name, "versions", "--json"], {
@@ -295,8 +360,7 @@ function registryVersions(name) {
     const parsed = JSON.parse(out);
     return Array.isArray(parsed) ? parsed : [parsed];
   } catch (e) {
-    const line = String(e.stderr || e.message).split("\n").find((l) => l.trim());
-    return { error: line ?? "npm view failed" };
+    return { error: npmErrText(e) };
   }
 }
 
@@ -311,8 +375,7 @@ function registryShasum(name, v) {
     });
     return JSON.parse(out);
   } catch (e) {
-    const line = String(e.stderr || e.message).split("\n").find((l) => l.trim());
-    return { error: line ?? "npm view failed" };
+    return { error: npmErrText(e) };
   }
 }
 
