@@ -26,9 +26,20 @@ describe("harness wiring docs", () => {
 
   it("README installs the pinned published fork for every client", () => {
     const readme = read("README.md");
-    expect(readme).toContain(`${pkg.name}@${pkg.version}`);
+    const pin = `${pkg.name}@${pkg.version}`;
+    expect(readme).toContain(pin);
+    // Bind each client's launch snippet to the pin: a single correct pin plus a
+    // list of client names passed even when one client's example used a stale
+    // version. The pi section points at the extension (whose pin lives in
+    // source), so it is held to the package name rather than the literal version.
     for (const client of ["Claude Code", "Codex", "Hermes Agent", "pi", "Zed", "Kilo Code", "Kimi Code"]) {
-      expect(readme, client).toContain(client);
+      const start = readme.indexOf(`**${client}**`);
+      expect(start, `${client} has no section in README`).toBeGreaterThanOrEqual(0);
+      const rest = readme.slice(start + client.length + 4);
+      const nextHeading = rest.search(/\n\*\*[A-Za-z]/);
+      const section = nextHeading === -1 ? rest : rest.slice(0, nextHeading);
+      const expected = client === "pi" ? `${pkg.name}@` : pin;
+      expect(section, `${client} section must carry ${expected}`).toContain(expected);
     }
   });
 
