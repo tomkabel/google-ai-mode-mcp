@@ -24,8 +24,25 @@ const flag = (name, def) => {
   const i = argv.indexOf(name);
   return i === -1 ? def : argv[i + 1];
 };
-const MIN_CPU = Number(flag("--min-cpu", "5")); // percent of one core
-const WINDOW = Number(flag("--window", "3000")); // ms between the two samples
+/**
+ * A numeric flag must be a finite number before it is used. `--min-cpu typo`, or
+ * the flag with no value, used to become NaN: the `cores*100 >= NaN` comparison
+ * is always false, so the watchdog reported a clean bill of health — and exit 0 —
+ * even with a process pinning a core.
+ */
+const num = (name, def, { min = 0, strict = false } = {}) => {
+  const raw = flag(`--${name}`, def);
+  const n = Number(raw);
+  if (!Number.isFinite(n) || (strict ? n <= min : n < min)) {
+    console.error(
+      `check-orphan-mcp: --${name} must be a finite number ${strict ? ">" : ">="} ${min} (got ${JSON.stringify(raw)})`,
+    );
+    exit(2);
+  }
+  return n;
+};
+const MIN_CPU = num("min-cpu", "5"); // percent of one core, >= 0
+const WINDOW = num("window", "3000", { min: 0, strict: true }); // ms between samples, > 0
 const JSON_OUT = argv.includes("--json");
 
 const read = (p, fallback = "") => {
@@ -78,19 +95,29 @@ for (const { pid, cmd } of candidates) {
   if (t === null) continue;
   first.set(pid, { cmd, t0: t, ...isOrphan(pid) });
 }
+// setTimeout only guarantees a LOWER bound: under load the callback can fire far
+// later than WINDOW. Divide by the interval actually measured, not by the
+// requested one — a 12 s gap on `--window 3000` otherwise reports ~4x the real
+// CPU share and raises a false alarm at the default threshold.
+const t0ms = performance.now();
 await new Promise((r) => setTimeout(r, WINDOW));
+const elapsedMs = Math.max(1, performance.now() - t0ms);
 
 const findings = [];
 for (const [pid, info] of first) {
   const t1 = ticks(pid);
   if (t1 === null) continue; // exited during the window: nothing to report
   const delta = t1 - info.t0;
-  const cores = delta / 100 / (WINDOW / 1000);
-  if (info.orphan && cores * 100 >= MIN_CPU) {
+  const cores = delta / 100 / (elapsedMs / 1000);
+  // Re-read the parent state NOW: if the host exited during the window, the
+  // server only became an orphan at the second sample, and the first sample's
+  // `orphan: false` would have hidden it. Report the ppid/parent from this check.
+  const now = isOrphan(pid);
+  if (now.orphan && cores * 100 >= MIN_CPU) {
     findings.push({
       pid,
-      ppid: info.ppid,
-      parent: info.parent.slice(0, 60),
+      ppid: now.ppid,
+      parent: now.parent.slice(0, 60),
       cores: Number(cores.toFixed(2)),
       total_cpu_s: Math.round(t1 / 100),
       cmd: info.cmd.slice(0, 140),
@@ -99,9 +126,9 @@ for (const [pid, info] of first) {
 }
 
 if (JSON_OUT) {
-  console.log(JSON.stringify({ window_ms: WINDOW, min_cpu_pct: MIN_CPU, scanned: first.size, findings }, null, 2));
+  console.log(JSON.stringify({ window_ms: Math.round(elapsedMs), min_cpu_pct: MIN_CPU, scanned: first.size, findings }, null, 2));
 } else {
-  console.log(`orphan-mcp watchdog: scanned ${first.size} MCP-ish processes over ${WINDOW}ms, min ${MIN_CPU}% of a core`);
+  console.log(`orphan-mcp watchdog: scanned ${first.size} MCP-ish processes over ${Math.round(elapsedMs)}ms, min ${MIN_CPU}% of a core`);
   if (!findings.length) {
     console.log("  no orphaned MCP server is burning CPU");
   } else {
