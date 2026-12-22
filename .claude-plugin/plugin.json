@@ -1,0 +1,10 @@
+{
+  "name": "google-ai-search",
+  "version": "1.1.0",
+  "description": "MCP server that plugs Claude into Google AI Mode for cited web research. Builds itself on first start; needs Node 18+ and a Chromium that Patchright can drive.",
+  "author": { "name": "Tom Kristian Abel", "url": "https://github.com/tomkabel" },
+  "homepage": "https://github.com/tomkabel/google-ai-mode-mcp",
+  "repository": "https://github.com/tomkabel/google-ai-mode-mcp",
+  "license": "MIT",
+  "keywords": ["mcp", "google-ai-mode", "web-research", "citations"]
+}

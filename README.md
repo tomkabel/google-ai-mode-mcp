@@ -117,6 +117,13 @@ Works with any MCP-compatible client. Pick your setup:
 claude mcp add google-ai-search npx google-ai-mode-mcp@latest
 ```
 
+**Claude Code plugin** (runs this repo's code, built on first start; needs Node 18+)
+```bash
+claude plugin marketplace add tomkabel/agent-tools
+claude plugin install google-ai-search@agent-tools
+```
+The first start runs `npm ci` and compiles `dist/`, which takes a few seconds. Do not also add the `claude mcp add` entry above, or the server is registered twice.
+
 **Codex**
 ```bash
 codex mcp add google-ai-search -- npx google-ai-mode-mcp@latest
