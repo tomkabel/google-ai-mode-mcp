@@ -172,6 +172,13 @@ args = [ "-y", "@tomkabel/google-ai-mode-mcp@1.1.1" ]
 { "mcpServers": { "google-ai-search": { "command": "npx", "args": ["-y", "@tomkabel/google-ai-mode-mcp@1.1.1"] } } }
 ```
 
+**Claude Code plugin** (runs this repo's code, built on first start; needs Node 18+)
+```bash
+claude plugin marketplace add tomkabel/agent-tools
+claude plugin install google-ai-search@agent-tools
+```
+The first start runs `npm ci` and compiles `dist/`, which takes a few seconds. Do not also add the `claude mcp add` entry above, or the server is registered twice.
+
 **Cline**
 ```bash
 cline mcp add google-ai-search -- npx -y @tomkabel/google-ai-mode-mcp@1.1.1

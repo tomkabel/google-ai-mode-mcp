@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "google-ai-search": {
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/plugin-start.sh"]
+    }
+  }
+}

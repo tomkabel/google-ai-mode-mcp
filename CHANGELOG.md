@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Claude Code plugin (`.claude-plugin/plugin.json`, `.mcp.json`, `scripts/plugin-start.sh`). The launcher builds `dist/` on first start, so it works without an npm publish.
+
 ### Breaking
 - `search_ai` no longer returns `sources`; it returns `sourceCount` instead. Source titles, URLs and publishers are page text and appeared outside the untrusted fence. They remain in the source list inside the fenced `markdown`.
 - The fenced `markdown` body now sits in a backtick code fence inside the markers, one backtick longer than the longest backtick run in the body (minimum three). Raw HTML such as `<!--`, `<script>` or `<style>` in page text could hide the END marker in a renderer with HTML enabled (e.g. markdown-it `html: true`); in a code fence it renders as text. Clients that strip the markers must also strip the fence lines. Saved files are unchanged.
