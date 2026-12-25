@@ -84,23 +84,46 @@ The two hard constraints make the order non-negotiable:
    upstream package identity and the workflow's name/`repository.url` would not
    match the trusted publisher.)
 
-   **Merge ordering vs. the pinned package (publish-before-merge is not possible
-   for the first release).** This branch pins the literal
-   `@tomkabel/google-ai-mode-mcp@1.1.1` in both `extensions/google-ai-search.ts`
-   and `README.md`. Because the trusted-publisher connection binds to
-   `publish.yml` — a file that only exists on this branch — nothing can stage a
-   release until that workflow is on `main`. So the first release is unavoidably
-   merge → tag → publish, and the pin is a literal that resolves to `E404` only
-   until the first approval lands. During that window the pi surface cannot start
-   and `npm run check:harness:spawn` reports it as
-   `E09_spawn_failed: npx -y @tomkabel/google-ai-mode-mcp@1.1.1: exited 127` — the
-   outage is surfaced, not hidden. The pin stays a literal regardless: a dynamic
-   pin would let the extension drift onto whatever `latest` resolves to, which is
-   the archived upstream `1.0.3`, so the literal trades a short, visible window
-   for permanent version safety.
-2. **Create the GitHub environment** `npm-publish` with required reviewers
-   (Settings → Environments). This is the human approval gate in front of the
-   runner.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ecea7a253dd32108c857f4226d53991f93918f1096225c660e50cc436c465cfe -->
+
+   **Merge ordering vs. the pinned package.** The extension and README pin
+   `@tomkabel/google-ai-mode-mcp@1.1.1`. The workflow that stages a release via
+   the trusted publisher must be on `main` before it can be tagged. Until the
+   newly staged version is approved, the pin returns `E404`, the pi surface
+   cannot start, and `npm run check:harness:spawn` reports `E09_spawn_failed`.
+   Keep the literal pin to prevent drift to another version.
+
+<!-- /coderabbit-ai-generated:v1 -->
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:20ddd27cc0d13753e09cd849f32b1379c340b02130ab279ac38df6ab773c9269 -->
+
+2. **Prepare the version and GitHub environment before starting the 2-day
+   window.** npm applies one uniqueness constraint across staged and published
+   versions ([npm-stage docs](https://docs.npmjs.com/cli/v11/commands/npm-stage/)).
+   The measured `1.1.1` stage occupies the version in `package.json`, so the
+   workflow cannot stage it again while that stage exists.
+
+   - **Reject the pending `1.1.1` stage** (the current-version path). First check
+     `npm stage list @tomkabel/google-ai-mode-mcp` and
+     `npm view @tomkabel/google-ai-mode-mcp versions --json`. If the recorded stage is
+     still pending, run `npm stage reject 67a5e5c4-07f4-4981-b950-8c0df0b6aec0`
+     with interactive 2FA, then verify that `1.1.1` is neither staged nor
+     published. The workflow will re-stage it after the `v1.1.1` tag is pushed.
+     The older `1.1.0` stage does not block this path.
+   - **Prepare a new version** if `1.1.1` has already been approved or the
+     existing stage should be kept. Choose a version that is neither staged nor
+     published; update `package.json`, `package-lock.json`, the extension and
+     README pins together and merge those changes to `main`. Do not pre-stage
+     it: the workflow must stage it through the new connection. Update the
+     version-specific acceptance commands below when following this path.
+
+   Create the GitHub environment `npm-publish` with required reviewers
+   (Settings → Environments) for the runner's human approval gate.
+
+<!-- /coderabbit-ai-generated:v1 -->
 3. **Configure the trusted publisher** at
    `https://www.npmjs.com/package/@tomkabel/google-ai-mode-mcp/access`:
 
@@ -123,31 +146,24 @@ The two hard constraints make the order non-negotiable:
    allowed for new connections), and never lands a version on the registry by
    itself.
 
-4. **Validate the connection within 2 days**: approving the staged `1.1.1` ships
-   it but does **not** validate the connection — approval is an interactive 2FA
-   action (`npm stage approve`), and npm does not run it over OIDC, so a green
-   approval proves nothing about the trusted-publisher wiring. Instead **cut a
-   tag** (`v*`) so the workflow stages a fresh release *through this
-   connection's* OIDC exchange, and confirm that exchange works (no `ENEEDAUTH`)
-   before the 2-day window closes. Approving the staged version remains a
-   separate shipping decision, not a validation step.
+<!-- coderabbit-ai-generated:v1 -->
 
-   **Resolve the already-staged `1.1.0` before you cut that tag.** npm enforces a
-   single uniqueness constraint across staged *and* published versions, so
-   re-staging `1.1.0` is rejected (`E409 Cannot stage previously published
-   version`; [npm-stage docs](https://docs.npmjs.com/cli/v11/commands/npm-stage/)),
-   and the workflow requires the tag to equal `package.json`. Two options:
+<!-- coderabbit-ai-generated-section:v1:c76fdda5b477225d0264302bd07ef9b2e975109e22bd72dd4b92ec887ac45f8d -->
 
-   - **Reject the pending stage** — `npm stage reject 676389b9-3b13-4f8f-8562-f38438b2100e`
-     (interactive 2FA), then cut `v1.1.0`. Reuses the version; the next release
-     would then be `1.1.1`.
-   - **Prepare a new version** — bump `package.json`, the extension pin and the
-     README pins together (`tests/harness-wiring-doc.test.ts` fails until they
-     match), stage it, then cut `v1.1.1`. **This is the option that was taken:**
-     `1.1.1` is the staged version (see *Measured state*), so the tag to cut is
-     `v1.1.1`; the stale `1.1.0` stage is left for a later `npm stage reject`.
+4. **Validate the connection within 2 days.** After completing step 2 and
+   creating the connection, push the tag matching `package.json`: `v1.1.1` on
+   the current-version path, or the matching tag for the new version. Either way,
+   the first tag must be cut after the workflow is on `main`. The workflow should
+   stage the free version through the connection's OIDC exchange; check the run for a
+   successful stage and no `ENEEDAUTH`.
 
-   Either way the first tag must be cut *after* the workflow is on `main`.
+   Approving the old stage ships it but does not exercise this connection. After
+   the workflow stages the new artifact, approve that stage with interactive 2FA
+   to ship it. Whether a successful staged publish alone validates the
+   connection before expiry remains unverified (see ADR 0002); check the
+   connection's status and resolve any expiry before relying on it.
+
+<!-- /coderabbit-ai-generated:v1 -->
 5. **Only after a green release**, set Publishing access to
    **"Require two-factor authentication and disallow bypass 2fa tokens
    (recommended)"**, then revoke any leftover automation token on the account.
